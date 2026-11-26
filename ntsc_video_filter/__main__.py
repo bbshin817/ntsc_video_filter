@@ -1,10 +1,14 @@
 """Video I/O and CLI for the composite receiver."""
 
 import argparse
+from contextlib import contextmanager
 from fractions import Fraction
 from math import sqrt
+import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 import av
 from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc, Colorspace
@@ -92,7 +96,49 @@ def mux_audio(dest, packet, track, copy, origin):
             dest.mux(track.encode(samples))
 
 
-def transcode(path, output, native, static, comb):
+def timecode(seconds):
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+@contextmanager
+def progress_line():
+    stream = sys.stderr
+    if not stream.isatty():
+        yield None
+        return
+
+    width = 0
+    next_refresh = 0.0
+
+    def update(position, total):
+        nonlocal width, next_refresh
+        now = monotonic()
+        if now < next_refresh:
+            return
+        next_refresh = now + 0.25
+        label = timecode(position)
+        if total > 0:
+            percent = min(100, max(0, int(100 * position / total)))
+            label = f"{percent:3d}%  {label} / {timecode(total)}"
+        try:
+            columns = os.get_terminal_size(stream.fileno()).columns or 80
+        except OSError:
+            columns = 80
+        width = min(max(width, len(label)), columns - 1)
+        stream.write("\r" + label[:width].ljust(width))
+        stream.flush()
+
+    try:
+        yield update
+    finally:
+        if width:
+            stream.write("\r" + " " * width + "\r")
+            stream.flush()
+
+
+def transcode(path, output, native, static, comb, progress=None):
     # Inspect the first displayed frame before the muxer writes its stream headers.
     with av.open(str(path)) as probe:
         first = next(probe.decode(video_stream(probe)), None)
@@ -129,6 +175,9 @@ def transcode(path, output, native, static, comb):
         origin = Fraction(source.start_time or 0, av.time_base)
         first_time = None
         next_time = origin
+        total = video.duration * video.time_base if video.duration else Fraction(source.duration or 0, av.time_base)
+        if progress:
+            progress(0, total)
         for packet in source.demux(video, *source.streams.audio):
             if packet.stream.index != video.index:
                 mux_audio(dest, packet, *audio[packet.stream.index], origin)
@@ -149,6 +198,8 @@ def transcode(path, output, native, static, comb):
                 rendered.pts = round((stamp - origin) / video.time_base)
                 rendered.duration = max(1, round(duration / video.time_base))
                 dest.mux(track.encode(rendered))
+                if progress:
+                    progress(next_time - (first_time if video.duration else origin), total)
         dest.mux(track.encode(None))
         for out_audio, copy in audio.values():
             if not copy:
@@ -171,9 +222,9 @@ def main():
     if output.exists():
         parser.error(f"出力ファイルが既にあります: {output}")
     try:
-        with TemporaryDirectory(dir=output.parent) as work:
+        with TemporaryDirectory(dir=output.parent) as work, progress_line() as progress:
             staged = Path(work) / ("video" + output.suffix.lower())
-            transcode(args.input, staged, args.native_size, args.static_phase, args.separation == "comb")
+            transcode(args.input, staged, args.native_size, args.static_phase, args.separation == "comb", progress)
             # Publish a complete file, including when two runs choose the same name.
             output.touch(exist_ok=False)
             try:

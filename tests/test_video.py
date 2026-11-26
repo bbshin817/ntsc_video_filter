@@ -26,7 +26,9 @@ class VideoTest(unittest.TestCase):
                 container.mux(stream.encode(None))
             target = source.with_suffix(".ntsc.mkv")
             args = [sys.executable, "-m", "ntsc_video_filter", str(source), "--separation", "comb"]
-            subprocess.run(args, capture_output=True, check=True)
+            converted = subprocess.run(args, capture_output=True, check=True, text=True)
+            self.assertEqual(converted.stdout.splitlines(), [str(target)])
+            self.assertEqual(converted.stderr, "")
             with av.open(str(target)) as encoded:
                 frames = list(encoded.decode(video=0))
                 self.assertEqual([f.pts * f.time_base * 1000 for f in frames], times)
