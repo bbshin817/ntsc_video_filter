@@ -11,6 +11,7 @@ requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.0,<3",
     "av>=19,<20",
+    "moderngl>=5.12,<6",
 ]
 
 [project.scripts]
@@ -18,3 +19,6 @@ ntsc-filter = "ntsc_video_filter.__main__:main"
 
 [tool.setuptools]
 packages = ["ntsc_video_filter"]
+
+[tool.setuptools.package-data]
+ntsc_video_filter = ["shaders/*.glsl"]

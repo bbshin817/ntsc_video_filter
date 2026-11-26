@@ -14,7 +14,7 @@ import av
 from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc, Colorspace
 import numpy as np
 
-from .receiver import composite
+from .gpu import GPUError, receiver
 
 
 def video_stream(container):
@@ -43,7 +43,7 @@ def signal_size(width, height, native):
     return max(1, int(width / pitch + 0.5)), max(1, int(height / pitch + 0.5))
 
 
-def filter_frame(frame, size, transform, field, comb):
+def filter_frame(frame, size, transform, field, comb, render):
     swap, flip_y, flip_x, _ = transform
     w, h = size
     source = frame.reformat(width=h if swap else w, height=w if swap else h,
@@ -56,7 +56,7 @@ def filter_frame(frame, size, transform, field, comb):
         rgb = rgb[::-1]
     if flip_x:
         rgb = rgb[:, ::-1]
-    return av.VideoFrame.from_ndarray(composite(rgb, field, comb), format="rgb24")
+    return av.VideoFrame.from_ndarray(render(rgb, field, comb), format="rgb24")
 
 
 def audio_tracks(source, dest, lossless):
@@ -138,7 +138,7 @@ def progress_line():
             stream.flush()
 
 
-def transcode(path, output, native, static, comb, progress=None):
+def transcode(path, output, native, static, comb, progress=None, device="auto"):
     # Inspect the first displayed frame before the muxer writes its stream headers.
     with av.open(str(path)) as probe:
         first = next(probe.decode(video_stream(probe)), None)
@@ -149,7 +149,7 @@ def transcode(path, output, native, static, comb, progress=None):
     size = signal_size(width, height, native)
     lossless = output.suffix.lower() == ".mkv"
 
-    with av.open(str(path)) as source, av.open(str(output), "w") as dest:
+    with receiver(size, device) as render, av.open(str(path)) as source, av.open(str(output), "w") as dest:
         video = video_stream(source)
         rate = video.guessed_rate or video.average_rate or Fraction(30)
         track = dest.add_stream("libx264rgb" if lossless else "libx264", rate=rate)
@@ -190,7 +190,7 @@ def transcode(path, output, native, static, comb, progress=None):
                     first_time = stamp
                 tick = (stamp - first_time) * 60
                 field = 0 if static else (tick // 1 % 2) * 4
-                rendered = filter_frame(frame, size, transform, field, comb)
+                rendered = filter_frame(frame, size, transform, field, comb, render)
                 rendered = rendered.reformat(width=width, height=height, format=track.pix_fmt,
                                              dst_colorspace=None if lossless else Colorspace.ITU709,
                                              interpolation="BILINEAR")
@@ -213,6 +213,7 @@ def main():
     parser.add_argument("--separation", choices=("notch", "comb"), default="notch", help="Y/C分離方式（既定は notch）")
     parser.add_argument("--static-phase", action="store_true", help="ドットクロールの位相を固定")
     parser.add_argument("--native-size", action="store_true", help="入力の各画素をそのまま信号の1画素にする")
+    parser.add_argument("--device", choices=("auto", "gpu", "cpu"), default="auto", help="信号処理の実行先（既定はGPU優先）")
     args = parser.parse_args()
     output = args.output or args.input.with_name(args.input.stem + ".ntsc.mkv")
     if not args.input.is_file():
@@ -224,7 +225,7 @@ def main():
     try:
         with TemporaryDirectory(dir=output.parent) as work, progress_line() as progress:
             staged = Path(work) / ("video" + output.suffix.lower())
-            transcode(args.input, staged, args.native_size, args.static_phase, args.separation == "comb", progress)
+            transcode(args.input, staged, args.native_size, args.static_phase, args.separation == "comb", progress, args.device)
             # Publish a complete file, including when two runs choose the same name.
             output.touch(exist_ok=False)
             try:
@@ -232,7 +233,7 @@ def main():
             except OSError:
                 output.unlink()
                 raise
-    except (OSError, ValueError, av.FFmpegError) as error:
+    except (OSError, ValueError, av.FFmpegError, GPUError) as error:
         parser.exit(1, f"変換に失敗しました: {error}\n")
     except KeyboardInterrupt:
         parser.exit(130, "変換を中断しました。\n")
