@@ -4,9 +4,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
 
 import av
+from av.video.reformatter import VideoReformatter
 from imageio_ffmpeg import get_ffmpeg_exe
+
+from ntsc_video_filter.__main__ import transcode
 
 
 def ffmpeg(*args):
@@ -26,6 +30,18 @@ def inspect_media(path):
 
 
 class FormatTest(unittest.TestCase):
+    def test_reuses_separate_color_converters_for_bt709(self):
+        with TemporaryDirectory() as tmp:
+            source = Path(tmp) / "bt709.mp4"
+            ffmpeg("-f", "lavfi", "-i", "testsrc2=s=96x64:r=25", "-frames:v", "3", "-c:v", "libx264",
+                   "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_trc", "bt709",
+                   "-color_primaries", "bt709", str(source))
+            converters = [Mock(wraps=VideoReformatter()) for _ in range(2)]
+            with patch("ntsc_video_filter.__main__.VideoReformatter", side_effect=converters):
+                transcode(source, Path(tmp) / "out.mp4", native=False, static=False, comb=False, device="cpu")
+            for converter, fmt in zip(converters, ("rgb24", "yuv420p"), strict=True):
+                self.assertEqual([call.kwargs["format"] for call in converter.reformat.call_args_list], [fmt] * 3)
+
     def test_keep_container_video_and_audio(self):
         with TemporaryDirectory() as tmp:
             for ext, video, audio in (("MP4", "libx264", "aac"), ("avi", "mpeg4", "pcm_s16le"),

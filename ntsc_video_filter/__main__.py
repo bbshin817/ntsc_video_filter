@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 import av
-from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc
+from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc, VideoReformatter
 import numpy as np
 
 from .gpu import GPUError, receiver
@@ -44,12 +44,13 @@ def signal_size(width, height, native):
     return max(1, int(width / pitch + 0.5)), max(1, int(height / pitch + 0.5))
 
 
-def filter_frame(frame, size, transform, field, comb, render):
+def filter_frame(frame, size, transform, field, comb, render, input_reformatter):
     swap, flip_y, flip_x = transform
     w, h = size
-    source = frame.reformat(width=h if swap else w, height=w if swap else h,
-                            format="rgb24", interpolation="AREA",
-                            dst_color_trc=ColorTrc.IEC61966_2_1, dst_color_primaries=ColorPrimaries.BT709)
+    source = input_reformatter.reformat(
+        frame, width=h if swap else w, height=w if swap else h, format="rgb24", interpolation="AREA",
+        dst_color_trc=ColorTrc.IEC61966_2_1, dst_color_primaries=ColorPrimaries.BT709,
+    )
     rgb = source.to_ndarray()
     if swap:
         rgb = rgb.swapaxes(0, 1)
@@ -67,7 +68,7 @@ def filter_frame(frame, size, transform, field, comb, render):
     return av.VideoFrame.from_ndarray(rgb, format="rgb24")
 
 
-def output_frame(rendered, original, track):
+def output_frame(rendered, original, track, output_reformatter):
     alpha = next((c for c in original.format.components if c.is_alpha), None)
     if alpha and any(c.is_alpha for c in track.format.components):
         rgba = "rgba64le" if alpha.bits > 8 else "rgba"
@@ -80,10 +81,11 @@ def output_frame(rendered, original, track):
     rendered.color_range = ColorRange.JPEG
     full_range = track.format.is_rgb or track.pix_fmt.startswith(("gray", "yuvj"))
     output_range = track.color_range or (ColorRange.JPEG if full_range else ColorRange.MPEG)
-    return rendered.reformat(width=track.width, height=track.height, format=track.pix_fmt,
-                             dst_colorspace=track.colorspace, dst_color_range=output_range,
-                             dst_color_trc=track.color_trc, dst_color_primaries=track.color_primaries,
-                             interpolation="BILINEAR")
+    return output_reformatter.reformat(
+        rendered, width=track.width, height=track.height, format=track.pix_fmt,
+        dst_colorspace=track.colorspace, dst_color_range=output_range,
+        dst_color_trc=track.color_trc, dst_color_primaries=track.color_primaries, interpolation="BILINEAR",
+    )
 
 
 def timecode(seconds):
@@ -163,6 +165,9 @@ def transcode(path, output, native, static, comb, progress=None, device="auto"):
         total = video.duration * video.time_base if video.duration else Fraction(source.duration or 0, av.time_base)
         if progress:
             progress(0, total)
+        # Keep each direction's swscale color tables across frames.
+        input_reformatter = VideoReformatter()
+        output_reformatter = VideoReformatter()
         for packet in source.demux(*streams):
             if packet.stream.index != video.index:
                 copy_packet(dest, packet, tracks[packet.stream.index], origin)
@@ -175,8 +180,8 @@ def transcode(path, output, native, static, comb, progress=None, device="auto"):
                     first_time = stamp
                 tick = (stamp - first_time) * 60
                 field = 0 if static else (tick // 1 % 2) * 4
-                rendered = filter_frame(frame, size, transform, field, comb, render)
-                rendered = output_frame(rendered, frame, track)
+                rendered = filter_frame(frame, size, transform, field, comb, render, input_reformatter)
+                rendered = output_frame(rendered, frame, track, output_reformatter)
                 rendered.time_base = video.time_base
                 rendered.pts = round((stamp - origin) / video.time_base)
                 rendered.duration = max(1, round(duration / video.time_base))
