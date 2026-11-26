@@ -12,6 +12,7 @@ dependencies = [
     "numpy>=2.0,<3",
     "av>=19,<20",
     "moderngl>=5.12,<6",
+    "imageio-ffmpeg>=0.6,<1",
 ]
 
 [project.scripts]

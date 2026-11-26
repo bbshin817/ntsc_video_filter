@@ -24,12 +24,13 @@ class VideoTest(unittest.TestCase):
                     frame.time_base, frame.pts = Fraction(1, 1000), stamp
                     container.mux(stream.encode(frame))
                 container.mux(stream.encode(None))
-            target = source.with_suffix(".ntsc.mkv")
+            target = source.with_suffix(".ntsc.nut")
             args = [sys.executable, "-m", "ntsc_video_filter", str(source), "--separation", "comb"]
             converted = subprocess.run(args, capture_output=True, check=True, text=True)
             self.assertEqual(converted.stdout.splitlines(), [str(target)])
             self.assertEqual(converted.stderr, "")
             with av.open(str(target)) as encoded:
+                self.assertEqual(encoded.streams.video[0].codec.canonical_name, "rawvideo")
                 frames = list(encoded.decode(video=0))
                 self.assertEqual([f.pts * f.time_base * 1000 for f in frames], times)
                 for frame, stamp in zip(frames, times, strict=True):

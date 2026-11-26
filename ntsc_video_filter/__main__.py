@@ -1,7 +1,7 @@
 """Video I/O and CLI for the composite receiver."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from fractions import Fraction
 from math import sqrt
 import os
@@ -11,10 +11,11 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 import av
-from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc, Colorspace
+from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc
 import numpy as np
 
 from .gpu import GPUError, receiver
+from .media import copy_packet, media_output, output_format, video_track
 
 
 def video_stream(container):
@@ -27,15 +28,15 @@ def video_stream(container):
 def orientation(frame):
     matrix = frame.side_data.get("DISPLAYMATRIX")
     if matrix is None:
-        return False, False, False, None
+        return False, False, False
     matrix = np.frombuffer(bytes(matrix), np.int32)
     a, b, c, d = matrix[[0, 1, 3, 4]]
-    # Bake camera rotations and reflections before filtering horizontal lines.
+    # Apply orthogonal camera transforms in display space while filtering.
     if a == d == 0:
-        return True, b < 0, c < 0, None
+        return True, b < 0, c < 0
     if b == c == 0:
-        return False, d < 0, a < 0, None
-    return False, False, False, matrix.tolist()
+        return False, d < 0, a < 0
+    return False, False, False
 
 
 def signal_size(width, height, native):
@@ -44,7 +45,7 @@ def signal_size(width, height, native):
 
 
 def filter_frame(frame, size, transform, field, comb, render):
-    swap, flip_y, flip_x, _ = transform
+    swap, flip_y, flip_x = transform
     w, h = size
     source = frame.reformat(width=h if swap else w, height=w if swap else h,
                             format="rgb24", interpolation="AREA",
@@ -56,44 +57,33 @@ def filter_frame(frame, size, transform, field, comb, render):
         rgb = rgb[::-1]
     if flip_x:
         rgb = rgb[:, ::-1]
-    return av.VideoFrame.from_ndarray(render(rgb, field, comb), format="rgb24")
+    rgb = render(rgb, field, comb)
+    if flip_x:
+        rgb = rgb[:, ::-1]
+    if flip_y:
+        rgb = rgb[::-1]
+    if swap:
+        rgb = rgb.swapaxes(0, 1)
+    return av.VideoFrame.from_ndarray(rgb, format="rgb24")
 
 
-def audio_tracks(source, dest, lossless):
-    tracks = {}
-    for stream in source.streams.audio:
-        name = stream.codec_context.name
-        copy = name in (dest.supported_codecs if lossless else {"aac", "mp3", "alac", "ac3", "eac3"})
-        if copy:
-            track = dest.add_stream_from_template(stream)
-        else:
-            rates = av.Codec("aac", "w").audio_rates
-            rate = min(rates, key=lambda r: abs(r - (stream.codec_context.sample_rate or 48000)))
-            track = dest.add_stream("aac", rate=rate)
-            layout = stream.codec_context.layout
-            name = {1: "mono", 2: "stereo"}.get(layout.nb_channels, layout.name)
-            track.layout = "stereo" if layout.nb_channels > 8 or name.endswith(" channels") else name
-            track.bit_rate = 96000 * track.layout.nb_channels
-        track.metadata.update(stream.metadata)
-        track.disposition = stream.disposition
-        tracks[stream.index] = (track, copy)
-    return tracks
-
-
-def mux_audio(dest, packet, track, copy, origin):
-    if copy:
-        if packet.size and packet.dts is not None:
-            offset = round(origin / packet.time_base)
-            packet.dts -= offset
-            if packet.pts is not None:
-                packet.pts -= offset
-            packet.stream = track
-            dest.mux(packet)
-    else:
-        for samples in packet.decode():
-            if samples.pts is not None:
-                samples.pts -= round(origin / samples.time_base)
-            dest.mux(track.encode(samples))
+def output_frame(rendered, original, track):
+    alpha = next((c for c in original.format.components if c.is_alpha), None)
+    if alpha and any(c.is_alpha for c in track.format.components):
+        rgba = "rgba64le" if alpha.bits > 8 else "rgba"
+        pixels = rendered.reformat(width=track.width, height=track.height, format=rgba,
+                                   interpolation="BILINEAR").to_ndarray().copy()
+        pixels[..., 3] = original.reformat(width=track.width, height=track.height, format=rgba).to_ndarray()[..., 3]
+        rendered = av.VideoFrame.from_ndarray(pixels, format=rgba)
+    rendered.color_trc = ColorTrc.IEC61966_2_1
+    rendered.color_primaries = ColorPrimaries.BT709
+    rendered.color_range = ColorRange.JPEG
+    full_range = track.format.is_rgb or track.pix_fmt.startswith(("gray", "yuvj"))
+    output_range = track.color_range or (ColorRange.JPEG if full_range else ColorRange.MPEG)
+    return rendered.reformat(width=track.width, height=track.height, format=track.pix_fmt,
+                             dst_colorspace=track.colorspace, dst_color_range=output_range,
+                             dst_color_trc=track.color_trc, dst_color_primaries=track.color_primaries,
+                             interpolation="BILINEAR")
 
 
 def timecode(seconds):
@@ -146,31 +136,26 @@ def transcode(path, output, native, static, comb, progress=None, device="auto"):
             raise ValueError("映像フレームがありません。")
         transform = orientation(first)
         width, height = (first.height, first.width) if transform[0] else (first.width, first.height)
+        muxer = output_format(probe, path.suffix)
     size = signal_size(width, height, native)
-    lossless = output.suffix.lower() == ".mkv"
 
-    with receiver(size, device) as render, av.open(str(path)) as source, av.open(str(output), "w") as dest:
+    with receiver(size, device) as render, av.open(str(path)) as source, ExitStack() as files:
         video = video_stream(source)
+        encoded_path = files.enter_context(media_output(source, video, output, muxer))
+        dest = files.enter_context(av.open(str(encoded_path), "w", format=muxer))
         rate = video.guessed_rate or video.average_rate or Fraction(30)
-        track = dest.add_stream("libx264rgb" if lossless else "libx264", rate=rate)
-        track.width, track.height = width, height
-        if lossless:
-            track.pix_fmt = "rgb24"
-            track.options = {"crf": "0", "preset": "veryfast"}
-        else:
-            track.pix_fmt = "yuv444p" if (width % 2 or height % 2) else "yuv420p"
-            track.options = {"crf": "16"}
-            track.colorspace = Colorspace.ITU709
-            track.color_range = ColorRange.MPEG
-        track.color_trc = ColorTrc.IEC61966_2_1
-        track.color_primaries = ColorPrimaries.BT709
-        sar = video.sample_aspect_ratio or Fraction(1)
-        track.codec_context.sample_aspect_ratio = 1 / sar if transform[0] else sar
-        if transform[3] is not None:
-            track.set_display_matrix(transform[3])
-        track.time_base = track.codec_context.time_base = video.time_base
-        track.codec_context.flags |= av.codec.context.Flags.frame_duration
-        audio = audio_tracks(source, dest, lossless)
+        tracks = {}
+        streams = list(source.streams) if encoded_path == output else [video]
+        for stream in streams:
+            if stream.index == video.index:
+                out = video_track(dest, video, first, rate)
+            else:
+                out = dest.add_stream_from_template(stream, opaque=True)
+            out.metadata.update(stream.metadata)
+            out.disposition = stream.disposition
+            tracks[stream.index] = out
+        track = tracks[video.index]
+        dest.set_chapters(source.chapters())
         dest.metadata.update(source.metadata)
         origin = Fraction(source.start_time or 0, av.time_base)
         first_time = None
@@ -178,9 +163,9 @@ def transcode(path, output, native, static, comb, progress=None, device="auto"):
         total = video.duration * video.time_base if video.duration else Fraction(source.duration or 0, av.time_base)
         if progress:
             progress(0, total)
-        for packet in source.demux(video, *source.streams.audio):
+        for packet in source.demux(*streams):
             if packet.stream.index != video.index:
-                mux_audio(dest, packet, *audio[packet.stream.index], origin)
+                copy_packet(dest, packet, tracks[packet.stream.index], origin)
                 continue
             for frame in packet.decode():
                 stamp = frame.pts * frame.time_base if frame.pts is not None else next_time
@@ -191,9 +176,7 @@ def transcode(path, output, native, static, comb, progress=None, device="auto"):
                 tick = (stamp - first_time) * 60
                 field = 0 if static else (tick // 1 % 2) * 4
                 rendered = filter_frame(frame, size, transform, field, comb, render)
-                rendered = rendered.reformat(width=width, height=height, format=track.pix_fmt,
-                                             dst_colorspace=None if lossless else Colorspace.ITU709,
-                                             interpolation="BILINEAR")
+                rendered = output_frame(rendered, frame, track)
                 rendered.time_base = video.time_base
                 rendered.pts = round((stamp - origin) / video.time_base)
                 rendered.duration = max(1, round(duration / video.time_base))
@@ -201,25 +184,22 @@ def transcode(path, output, native, static, comb, progress=None, device="auto"):
                 if progress:
                     progress(next_time - (first_time if video.duration else origin), total)
         dest.mux(track.encode(None))
-        for out_audio, copy in audio.values():
-            if not copy:
-                dest.mux(out_audio.encode(None))
 
 
 def main():
     parser = argparse.ArgumentParser(description="ゲームのNTSCコンポジット処理を動画に適用します。")
     parser.add_argument("input", type=Path, metavar="INPUT", help="入力動画")
-    parser.add_argument("output", type=Path, nargs="?", metavar="OUTPUT", help="出力先（既定は 入力名.ntsc.mkv）")
+    parser.add_argument("output", type=Path, nargs="?", metavar="OUTPUT", help="出力先（既定は 元の拡張子の前に .ntsc を追加）")
     parser.add_argument("--separation", choices=("notch", "comb"), default="notch", help="Y/C分離方式（既定は notch）")
     parser.add_argument("--static-phase", action="store_true", help="ドットクロールの位相を固定")
     parser.add_argument("--native-size", action="store_true", help="入力の各画素をそのまま信号の1画素にする")
     parser.add_argument("--device", choices=("auto", "gpu", "cpu"), default="auto", help="信号処理の実行先（既定はGPU優先）")
     args = parser.parse_args()
-    output = args.output or args.input.with_name(args.input.stem + ".ntsc.mkv")
+    output = args.output or args.input.with_name(args.input.stem + ".ntsc" + args.input.suffix)
     if not args.input.is_file():
         parser.error(f"入力動画が見つかりません: {args.input}")
-    if output.suffix.lower() not in {".mp4", ".mkv"}:
-        parser.error("出力の拡張子は .mkv または .mp4 を指定してください。")
+    if args.output and output.suffix.lower() != args.input.suffix.lower():
+        parser.error("出力には入力動画と同じ拡張子を指定してください。")
     if output.exists():
         parser.error(f"出力ファイルが既にあります: {output}")
     try:
