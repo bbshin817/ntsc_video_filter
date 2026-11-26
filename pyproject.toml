@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ntsc-video-filter"
+version = "0.1.0"
+description = "Apply the skirmish game's NTSC composite receiver to video."
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0,<3",
+    "av>=19,<20",
+]
+
+[tool.setuptools]
+packages = ["ntsc_video_filter"]
