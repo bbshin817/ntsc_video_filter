@@ -12,5 +12,8 @@ dependencies = [
     "av>=19,<20",
 ]
 
+[project.scripts]
+ntsc-filter = "ntsc_video_filter.__main__:main"
+
 [tool.setuptools]
 packages = ["ntsc_video_filter"]
