@@ -18,8 +18,8 @@ dependencies = [
 [project.scripts]
 ntsc-filter = "ntsc_video_filter.__main__:main"
 
-[tool.setuptools]
-packages = ["ntsc_video_filter"]
+[tool.setuptools.packages.find]
+include = ["ntsc_video_filter*"]
 
 [tool.setuptools.package-data]
 ntsc_video_filter = ["shaders/*.glsl"]
